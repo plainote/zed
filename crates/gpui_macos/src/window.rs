@@ -860,11 +860,14 @@ impl MacWindowState {
             return;
         }
         self.renderer.set_ordered_out(false);
+        // A window just ordered in counts as visible before AppKit's occlusion notice, which
+        // comes refreshes later: a frame it puts off draws at a later tick (`Fresh`).
         unsafe {
-            if !self
-                .native_window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
+            if !self.renderer.is_fresh()
+                && !self
+                    .native_window
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
             {
                 return;
             }
@@ -3349,6 +3352,11 @@ extern "C" fn set_frame_size(this: &Object, _: Sel, size: NSSize) {
 extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
+    // Just ordered in, with a frame in flight (`Fresh`), as when Core Animation displays the
+    // layer while the order-in's transaction commits: the window, still dirty, draws later.
+    if lock.renderer.puts_frame_off() {
+        return;
+    }
     if let Some(mut callback) = lock.request_frame_callback.take() {
         // An app draws an ordered-out window right before ordering it in, so the first frame
         // composited is a fresh one. That frame is held and presented with the order-in
@@ -3386,6 +3394,11 @@ extern "C" fn step(view: *mut c_void) {
     if !is_visible(lock.native_window) {
         lock.renderer.set_ordered_out(true);
         lock.stop_display_link();
+        return;
+    }
+    // Just ordered in, with a frame in flight that hasn't been presented yet: the whole frame,
+    // a resize asked for with it included, waits for a later tick (`Fresh`).
+    if lock.renderer.puts_frame_off() {
         return;
     }
 
@@ -3429,6 +3442,7 @@ fn will_order(this: &Object, out: bool) {
         lock.renderer.set_ordered_out(true);
         lock.stop_display_link();
     } else if !is_visible(lock.native_window) {
+        lock.renderer.ordered_in();
         lock.renderer.present_held();
     }
 }
@@ -3441,7 +3455,9 @@ fn did_order(this: &Object) {
     let Some(mut lock) = window_state.try_lock() else {
         return;
     };
-    if is_visible(lock.native_window) && lock.renderer.is_ordered_out() {
+    if is_visible(lock.native_window)
+        && (lock.renderer.is_ordered_out() || lock.renderer.is_fresh())
+    {
         lock.start_display_link();
     }
 }

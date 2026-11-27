@@ -26,6 +26,7 @@ use objc::{self, msg_send, sel, sel_impl};
 use parking_lot::{Condvar, Mutex};
 
 use std::{cell::Cell, ffi::c_void, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 // Exported to metal
@@ -47,6 +48,10 @@ const GLASS_BLUR_LEVELS: usize = 4;
 const GLASS_PER_DRAW: usize = 4096 / mem::size_of::<Glass>();
 /// The longest `FramesFinished` waits; past it the present goes ahead.
 const GPU_WAIT: Duration = Duration::from_millis(50);
+/// The longest a window just ordered in paces its frames one at a time (`Fresh`): Core
+/// Animation's own timeout for a drawable, after which a blocked `nextDrawable` would have
+/// gone ahead anyway.
+const FRESH_WAIT: Duration = Duration::from_secs(1);
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -131,6 +136,8 @@ pub struct MetalRenderer {
     /// The window is ordered out: a frame drawn now is held, not presented (`present_held`).
     holds_present: bool,
     held: Option<metal::MetalDrawable>,
+    /// Since the window was ordered in, until a frame reached the screen (`Fresh`).
+    fresh: Option<Fresh>,
     /// For headless rendering, tracks whether output should be opaque
     opaque: bool,
     command_queue: CommandQueue,
@@ -245,6 +252,62 @@ mod async_present_tests {
         assert_eq!(state.dropped_newest, Some(0), "the newest picture: present it again");
         state.ordered_out = false;
         assert!(state.due(0));
+    }
+}
+
+/// A window just ordered in. Until the transaction that orders it in has been committed and
+/// the window composited, none of the layer's drawables comes back, and the window server
+/// can hold off compositing a window ordered back in right after its order-out for hundreds
+/// of milliseconds. A frame that asks for a drawable then waits in `nextDrawable`, up to a
+/// second, with the main thread blocked. So until a frame since the order-in has been
+/// presented on screen, the window has at most one frame in flight: a frame presents only once
+/// the one before it has been presented or dropped (its presented handler has run). Every other
+/// frame is put off to the display link's next tick. After `FRESH_WAIT` it paces no longer.
+struct Fresh {
+    since: Instant,
+    /// The handler of the frame in flight has run (it was presented or dropped).
+    in_flight_done: Option<Arc<AtomicBool>>,
+    /// A frame since the order-in has been presented on screen.
+    on_screen: Arc<AtomicBool>,
+}
+
+impl Fresh {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            in_flight_done: None,
+            on_screen: Arc::default(),
+        }
+    }
+
+    /// `drawable` is the frame now in flight. Set what it returns if the frame is dropped
+    /// before it presents: its handler never runs then.
+    fn present(&mut self, drawable: &metal::MetalDrawableRef) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        let on_screen = self.on_screen.clone();
+        let handler_done = done.clone();
+        let block = ConcreteBlock::new(move |drawable: &metal::DrawableRef| {
+            // A dropped frame is reported at time zero.
+            if drawable.presented_time() > 0. {
+                on_screen.store(true, Ordering::Release);
+            }
+            handler_done.store(true, Ordering::Release);
+        });
+        drawable.add_presented_handler(&block.copy());
+        self.in_flight_done = Some(done.clone());
+        done
+    }
+
+    /// Whether pacing is over: a frame reached the screen, or `FRESH_WAIT` passed.
+    fn over(&self) -> bool {
+        self.on_screen.load(Ordering::Acquire) || self.since.elapsed() >= FRESH_WAIT
+    }
+
+    /// Whether a frame must wait now: the one in flight hasn't been presented or dropped.
+    fn waits(&self) -> bool {
+        self.in_flight_done
+            .as_ref()
+            .is_some_and(|done| !done.load(Ordering::Acquire))
     }
 }
 
@@ -500,6 +563,7 @@ impl MetalRenderer {
             present_again: false,
             holds_present: false,
             held: None,
+            fresh: None,
             is_apple_gpu,
             is_unified_memory,
             opaque,
@@ -585,6 +649,19 @@ impl MetalRenderer {
         if self.held.take().is_some() {
             self.present_again = true;
         }
+        if ordered_out {
+            self.fresh = None;
+        }
+    }
+
+    /// The window is about to be ordered in: its next frame presents, and the ones after it
+    /// wait for that frame to reach the screen (`Fresh`).
+    pub fn ordered_in(&mut self) {
+        // AppKit's ordering methods call each other: one order-in, one `Fresh`.
+        if self.is_fresh() {
+            return;
+        }
+        self.fresh = Some(Fresh::new());
     }
 
     /// A frame drawn while this is set, which presents with the transaction, is kept for
@@ -597,6 +674,24 @@ impl MetalRenderer {
         self.holds_present
     }
 
+    /// Whether the window, just ordered in and not on screen yet, has a frame in flight: a
+    /// frame now could wait for a drawable (`Fresh`). The platform then puts the whole frame
+    /// off to the next tick, a resize with it.
+    pub fn puts_frame_off(&mut self) -> bool {
+        let Some(fresh) = &self.fresh else {
+            return false;
+        };
+        if fresh.over() {
+            self.fresh = None;
+            return false;
+        }
+        fresh.waits()
+    }
+
+    pub fn is_fresh(&self) -> bool {
+        self.fresh.as_ref().is_some_and(|fresh| !fresh.over())
+    }
+
     pub fn is_ordered_out(&self) -> bool {
         self.async_presents.state.lock().ordered_out
     }
@@ -607,6 +702,9 @@ impl MetalRenderer {
         let (Some(drawable), Some(layer)) = (self.held.take(), &self.layer) else {
             return false;
         };
+        if let Some(fresh) = &mut self.fresh {
+            fresh.present(&drawable);
+        }
         layer.set_presents_with_transaction(true);
         drawable.present();
         layer.set_presents_with_transaction(self.presents_with_transaction);
@@ -730,6 +828,13 @@ impl MetalRenderer {
             layer.set_framebuffer_only(framebuffer_only);
             self.framebuffer_only = framebuffer_only;
         }
+        // The platform puts a whole frame off before this (`puts_frame_off`); a draw that
+        // comes by another path is put off here.
+        if self.puts_frame_off() {
+            log::debug!("put a frame off: the window just ordered in has one in flight");
+            self.present_again = true;
+            return;
+        }
         // A newer frame replaces one held for the order-in; its drawable goes back unpresented.
         self.held = None;
         let drawable = if let Some(drawable) = layer.next_drawable() {
@@ -763,10 +868,14 @@ impl MetalRenderer {
             if self.holds_present {
                 self.held = Some(drawable.to_owned());
             } else {
+                if let Some(fresh) = &mut self.fresh {
+                    fresh.present(drawable);
+                }
                 drawable.present();
                 self.async_presents.state.lock().epoch += 1;
             }
         } else {
+            let in_flight_done = self.fresh.as_mut().map(|fresh| fresh.present(drawable));
             // What `present_drawable` does, ordered by `AsyncPresents`.
             let drawable = drawable.to_owned();
             let presents = self.async_presents.clone();
@@ -776,6 +885,8 @@ impl MetalRenderer {
                 let mut state = presents.state.lock();
                 if state.due(epoch) {
                     drawable.present();
+                } else if let Some(done) = &in_flight_done {
+                    done.store(true, Ordering::Release);
                 }
             });
             command_buffer.add_scheduled_handler(&present.copy());

@@ -128,6 +128,9 @@ pub struct MetalRenderer {
     /// A transactional present waits for the GPU to finish its frame (a resize's frame).
     completes_before_present: bool,
     present_again: bool,
+    /// The window is ordered out: a frame drawn now is held, not presented (`present_held`).
+    holds_present: bool,
+    held: Option<metal::MetalDrawable>,
     /// For headless rendering, tracks whether output should be opaque
     opaque: bool,
     command_queue: CommandQueue,
@@ -187,18 +190,26 @@ struct AsyncPresentState {
     /// present superseded it: it may have been the newest picture.
     dropped_newest: Option<u64>,
     timeouts: u64,
+    /// The window is ordered out. A frame presented to it is never composited, and its
+    /// drawable doesn't come back to the layer in time: the next show's `nextDrawable` then
+    /// waits a second, Core Animation's timeout. Such a frame is dropped instead.
+    ordered_out: bool,
 }
 
 impl AsyncPresentState {
     /// A frame presented on its own in `epoch` comes due: whether to present it now.
     fn due(&mut self, epoch: u64) -> bool {
-        if !self.transactional && self.epoch == epoch {
+        if !self.transactional && !self.ordered_out && self.epoch == epoch {
             return true;
         }
         if self.epoch == epoch {
             self.dropped_newest = Some(epoch);
         }
-        log::debug!("dropped a frame presented too late");
+        if self.ordered_out {
+            log::debug!("dropped a frame due after its window was ordered out");
+        } else {
+            log::debug!("dropped a frame presented too late");
+        }
         false
     }
 
@@ -228,6 +239,16 @@ mod async_present_tests {
         assert!(!state.due(0), "an older epoch: dropped");
         assert!(!state.end_transactional());
         assert!(state.due(1));
+    }
+
+    #[test]
+    fn a_frame_due_while_the_window_is_ordered_out_is_dropped_and_presented_again() {
+        let mut state = AsyncPresentState::default();
+        state.ordered_out = true;
+        assert!(!state.due(0), "never presented to an ordered-out window");
+        assert_eq!(state.dropped_newest, Some(0), "the newest picture: present it again");
+        state.ordered_out = false;
+        assert!(state.due(0));
     }
 }
 
@@ -481,6 +502,8 @@ impl MetalRenderer {
             counted: 0,
             completes_before_present: false,
             present_again: false,
+            holds_present: false,
+            held: None,
             is_apple_gpu,
             is_unified_memory,
             opaque,
@@ -550,6 +573,54 @@ impl MetalRenderer {
     /// Whether the next frame must present again: a dropped frame was the newest picture.
     pub fn take_present_again(&mut self) -> bool {
         mem::take(&mut self.present_again)
+    }
+
+    /// Whether the window is ordered out. Ordered out, frames presented on their own are
+    /// dropped. A held frame still here goes either way (back in, it missed its order-in).
+    /// The next frame then presents the last scene if a dropped frame was the newest picture.
+    pub fn set_ordered_out(&mut self, ordered_out: bool) {
+        let mut state = self.async_presents.state.lock();
+        state.ordered_out = ordered_out;
+        if !ordered_out && !state.transactional && state.dropped_newest.take() == Some(state.epoch)
+        {
+            self.present_again = true;
+        }
+        drop(state);
+        if self.held.take().is_some() {
+            self.present_again = true;
+        }
+    }
+
+    /// A frame drawn while this is set, which presents with the transaction, is kept for
+    /// `present_held` instead of presented: the window it's for is ordered out.
+    pub fn set_holds_present(&mut self, holds: bool) {
+        self.holds_present = holds;
+    }
+
+    pub fn holds_present(&self) -> bool {
+        self.holds_present
+    }
+
+    pub fn is_ordered_out(&self) -> bool {
+        self.async_presents.state.lock().ordered_out
+    }
+
+    /// Presents the frame drawn while the window was ordered out, with the transaction that
+    /// orders it in (call it right before the order-in). False when no frame is held.
+    pub fn present_held(&mut self) -> bool {
+        let (Some(drawable), Some(layer)) = (self.held.take(), &self.layer) else {
+            return false;
+        };
+        layer.set_presents_with_transaction(true);
+        drawable.present();
+        layer.set_presents_with_transaction(self.presents_with_transaction);
+        self.async_presents.state.lock().epoch += 1;
+        true
+    }
+
+    /// The frame isn't drawn now: the next frame presents the last scene.
+    pub fn put_off_present(&mut self) {
+        self.present_again = true;
     }
 
     /// What a switch to transactional presents waits for first (`AsyncPresents`).
@@ -663,6 +734,8 @@ impl MetalRenderer {
             layer.set_framebuffer_only(framebuffer_only);
             self.framebuffer_only = framebuffer_only;
         }
+        // A newer frame replaces one held for the order-in; its drawable goes back unpresented.
+        self.held = None;
         let drawable = if let Some(drawable) = layer.next_drawable() {
             drawable
         } else {
@@ -691,8 +764,12 @@ impl MetalRenderer {
             }
             // Free once the buffer has finished; needed if that wait timed out.
             command_buffer.wait_until_scheduled();
-            drawable.present();
-            self.async_presents.state.lock().epoch += 1;
+            if self.holds_present {
+                self.held = Some(drawable.to_owned());
+            } else {
+                drawable.present();
+                self.async_presents.state.lock().epoch += 1;
+            }
         } else {
             // What `present_drawable` does, ordered by `AsyncPresents`.
             let drawable = drawable.to_owned();

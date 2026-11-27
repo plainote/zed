@@ -486,6 +486,23 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
 
         decl.add_method(sel!(close), close_window as extern "C" fn(&Object, Sel));
 
+        // AppKit's own ordering, which an app may call directly to hide and show a window
+        // without closing it: GPUI must know at once, not at the later occlusion notice.
+        decl.add_method(sel!(orderOut:), order_out as extern "C" fn(&Object, Sel, id));
+        decl.add_method(
+            sel!(orderWindow:relativeTo:),
+            order_window as extern "C" fn(&Object, Sel, NSInteger, NSInteger),
+        );
+        decl.add_method(sel!(orderFront:), order_front as extern "C" fn(&Object, Sel, id));
+        decl.add_method(
+            sel!(orderFrontRegardless),
+            order_front_regardless as extern "C" fn(&Object, Sel),
+        );
+        decl.add_method(
+            sel!(makeKeyAndOrderFront:),
+            make_key_and_order_front as extern "C" fn(&Object, Sel, id),
+        );
+
         decl.add_method(
             sel!(draggingEntered:),
             dragging_entered as extern "C" fn(&Object, Sel, id) -> NSDragOperation,
@@ -838,6 +855,11 @@ impl MacWindowState {
 
     fn start_display_link(&mut self) {
         self.stop_display_link();
+        // However AppKit brought it back (an order-in, an app unhide), the window is in.
+        if !is_visible(self.native_window) {
+            return;
+        }
+        self.renderer.set_ordered_out(false);
         unsafe {
             if !self
                 .native_window
@@ -2145,6 +2167,14 @@ impl PlatformWindow for MacWindow {
 
     fn draw(&self, scene: &gpui::Scene) {
         let mut this = self.0.lock();
+        // A frame presented to an ordered-out window is never composited and holds its
+        // drawable, so the next show waits for one. Only `displayLayer:` draws an ordered-out
+        // window, and it holds the frame for the order-in.
+        if !this.renderer.holds_present() && !is_visible(this.native_window) {
+            log::debug!("put a frame off: its window is ordered out");
+            this.renderer.put_off_present();
+            return;
+        }
         this.renderer.draw(scene);
     }
 
@@ -3024,6 +3054,12 @@ extern "C" fn window_did_change_occlusion_state(this: &Object, _: Sel, _: id) {
             lock.move_traffic_light();
             lock.start_display_link();
         } else {
+            // After a hide and a show a few ms apart, AppKit can report the hide after the
+            // show: the link then waits for the next notice, an order-in or key status.
+            log::debug!(
+                "the occlusion notice stopped the display link (window visible: {})",
+                is_visible(lock.native_window)
+            );
             lock.stop_display_link();
         }
     }
@@ -3321,16 +3357,30 @@ extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     if let Some(mut callback) = lock.request_frame_callback.take() {
+        // An app draws an ordered-out window right before ordering it in, so the first frame
+        // composited is a fresh one. That frame is held and presented with the order-in
+        // (`will_order`): presented now, it would go to an ordered-out window.
+        let hidden = !is_visible(lock.native_window);
         lock.stop_display_link();
         drop(lock);
         present_with_transaction(&window_state);
-        callback(Default::default());
+        let mut lock = window_state.lock();
+        lock.renderer.set_holds_present(hidden);
+        let options = RequestFrameOptions {
+            require_presentation: lock.renderer.take_present_again(),
+            ..Default::default()
+        };
+        drop(lock);
+        callback(options);
         end_frame_resize(&window_state);
 
         let mut lock = window_state.lock();
         lock.request_frame_callback = Some(callback);
+        lock.renderer.set_holds_present(false);
         lock.renderer.set_presents_with_transaction(false);
-        lock.start_display_link();
+        if !hidden {
+            lock.start_display_link();
+        }
     }
 }
 
@@ -3338,6 +3388,14 @@ extern "C" fn step(view: *mut c_void) {
     let view = view as id;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    // Ordered out (and AppKit hasn't sent its occlusion notice yet): draw nothing and leave
+    // the window dirty; the next show draws it. The link starts again at the order-in.
+    if !is_visible(lock.native_window) {
+        log::debug!("skipped a tick and stopped the display link: the window is ordered out");
+        lock.renderer.set_ordered_out(true);
+        lock.stop_display_link();
+        return;
+    }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         // A frame dropped while the layer presented with the transaction may have been the
@@ -3351,6 +3409,121 @@ extern "C" fn step(view: *mut c_void) {
         end_frame_resize(&window_state);
         window_state.lock().request_frame_callback = Some(callback);
     }
+}
+
+fn is_visible(native_window: id) -> bool {
+    let visible: BOOL = unsafe { msg_send![native_window, isVisible] };
+    visible == YES
+}
+
+/// The window's state, unless the window isn't set up yet or GPUI holds its lock on this
+/// thread (it orders windows itself, from inside its own calls).
+fn try_window_state(this: &Object) -> Option<Arc<Mutex<MacWindowState>>> {
+    let raw: *mut c_void = unsafe { *this.get_ivar(WINDOW_STATE_IVAR) };
+    if raw.is_null() {
+        log::debug!("an ordering before the window is set up: not tracked");
+        return None;
+    }
+    Some(unsafe { get_window_state(this) })
+}
+
+/// Logged: the tick's visibility check and the occlusion notice are then all that track it.
+fn try_lock_for_ordering(
+    window_state: &Arc<Mutex<MacWindowState>>,
+) -> Option<parking_lot::MutexGuard<'_, MacWindowState>> {
+    let lock = window_state.try_lock();
+    if lock.is_none() {
+        log::debug!("an ordering while GPUI holds the window's lock: not tracked");
+    }
+    lock
+}
+
+/// Right before AppKit orders the window: going out, nothing presented from now on reaches
+/// it, and its display link stops; coming in, the frame drawn for it while it was out
+/// presents with the order-in's transaction.
+fn will_order(this: &Object, out: bool) {
+    let Some(window_state) = try_window_state(this) else {
+        return;
+    };
+    let Some(mut lock) = try_lock_for_ordering(&window_state) else {
+        return;
+    };
+    if out {
+        lock.renderer.set_ordered_out(true);
+        lock.stop_display_link();
+    } else if !is_visible(lock.native_window) {
+        lock.renderer.present_held();
+    }
+}
+
+/// Right after AppKit ordered the window: back in, it draws on its display link again.
+fn did_order(this: &Object) {
+    let Some(window_state) = try_window_state(this) else {
+        return;
+    };
+    let Some(mut lock) = try_lock_for_ordering(&window_state) else {
+        return;
+    };
+    if is_visible(lock.native_window) && lock.renderer.is_ordered_out() {
+        lock.start_display_link();
+    }
+}
+
+fn window_superclass(this: &Object) -> &'static Class {
+    let is_panel: BOOL = unsafe { msg_send![this, isKindOfClass: class!(NSPanel)] };
+    if is_panel == YES {
+        class!(NSPanel)
+    } else {
+        class!(NSWindow)
+    }
+}
+
+extern "C" fn order_out(this: &Object, _: Sel, sender: id) {
+    will_order(this, true);
+    unsafe {
+        let _: () = msg_send![super(this, window_superclass(this)), orderOut: sender];
+    }
+    did_order(this);
+}
+
+extern "C" fn order_window(this: &Object, _: Sel, place: NSInteger, other: NSInteger) {
+    // NSWindowOut
+    will_order(this, place == 0);
+    unsafe {
+        let _: () = msg_send![
+            super(this, window_superclass(this)),
+            orderWindow: place
+            relativeTo: other
+        ];
+    }
+    did_order(this);
+}
+
+extern "C" fn order_front(this: &Object, _: Sel, sender: id) {
+    will_order(this, false);
+    unsafe {
+        let _: () = msg_send![super(this, window_superclass(this)), orderFront: sender];
+    }
+    did_order(this);
+}
+
+extern "C" fn order_front_regardless(this: &Object, _: Sel) {
+    will_order(this, false);
+    unsafe {
+        let _: () = msg_send![super(this, window_superclass(this)), orderFrontRegardless];
+    }
+    did_order(this);
+}
+
+extern "C" fn make_key_and_order_front(this: &Object, _: Sel, sender: id) {
+    will_order(this, false);
+    unsafe {
+        let _: () = msg_send![
+            super(this, window_superclass(this)),
+            makeKeyAndOrderFront: sender
+        ];
+    }
+    did_order(this);
 }
 
 /// Switches the renderer to presenting with Core Animation's transaction once the frames it

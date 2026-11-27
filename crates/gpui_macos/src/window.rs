@@ -3225,12 +3225,18 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
     // This is only done on subsequent activations (not the first) to ensure the initial focus
     // path is properly established. Without this guard, the focus state would remain unset until
     // the first mouse click, causing keybindings to be non-functional.
+    //
+    // Only a window in a native tab group can flicker so. Any other window draws at the display
+    // link's next tick: a frame drawn inside `makeKeyWindow` right after an order-in is a second
+    // frame before the order-in reaches the screen, which waited a second for a drawable.
     if selector == sel!(windowDidBecomeKey:) && is_active {
         let window_state = unsafe { get_window_state(this) };
         let mut lock = window_state.lock();
 
         if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
+            if in_native_tab_group(lock.native_window)
+                && let Some(mut callback) = lock.request_frame_callback.take()
+            {
                 lock.stop_display_link();
                 drop(lock);
                 present_with_transaction(&window_state);
@@ -3413,6 +3419,13 @@ extern "C" fn step(view: *mut c_void) {
         callback(options);
         end_frame_resize(&window_state);
         window_state.lock().request_frame_callback = Some(callback);
+    }
+}
+
+fn in_native_tab_group(native_window: id) -> bool {
+    unsafe {
+        let tabs: id = msg_send![native_window, tabbedWindows];
+        !tabs.is_null() && NSArray::count(tabs) > 1
     }
 }
 

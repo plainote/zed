@@ -3376,9 +3376,9 @@ const NS_VIEW_LAYER_CONTENTS_REDRAW_NEVER: NSInteger = 0;
 /// draws (`PlatformWindow::next_frame_resize`). Its Core Animation transaction stays open
 /// until the frame has presented in it (`end_frame_resize`), so the window, the views
 /// AppKit autoresizes and the frame drawn for the new size reach the screen together.
-/// It nests in the implicit transaction the layer-property sets below open, which flushes
-/// at the end of the run-loop turn; that still lands as one, since the bounds change happens
-/// inside `setFrame:` with GPUI's redraw off and the frame has finished on the GPU.
+/// It nests in the implicit transaction the layer-property sets below open; that still
+/// lands as one, since the bounds change happens inside `setFrame:` with GPUI's redraw off
+/// and the frame has finished on the GPU. `end_frame_resize` flushes it once it commits.
 fn begin_frame_resize(window_state: &Arc<Mutex<MacWindowState>>) {
     let mut lock = window_state.lock();
     let Some(frame) = lock.take_next_frame() else {
@@ -3415,9 +3415,9 @@ fn begin_frame_resize(window_state: &Arc<Mutex<MacWindowState>>) {
     }
 }
 
-/// Ends the transaction `begin_frame_resize` opened, once the frame has presented in it
-/// (its parent flushes at the end of the run-loop turn), and lets GPUI's view redraw on a
-/// resize again as it did before.
+/// Ends the transaction `begin_frame_resize` opened, once the frame has presented in it,
+/// sends it to the render server at once, and lets GPUI's view redraw on a resize again as
+/// it did before.
 fn end_frame_resize(window_state: &Arc<Mutex<MacWindowState>>) {
     let mut lock = window_state.lock();
     let Some(redraw) = lock.resize_transaction.take() else {
@@ -3429,6 +3429,12 @@ fn end_frame_resize(window_state: &Arc<Mutex<MacWindowState>>) {
     drop(lock);
     unsafe {
         let _: () = msg_send![class!(CATransaction), commit];
+        // The commit nests in the implicit transaction, which Core Animation would only send
+        // at the end of the run-loop turn: often too late for the next refresh, so the resized
+        // frame showed a refresh late. Flushing sends the window's frame, the other views and
+        // the drawable now, still as one transaction, so it doesn't bring back the stretched
+        // frame this resize exists to prevent.
+        let _: () = msg_send![class!(CATransaction), flush];
         // The window server draws a borderless window's shadow from its shape.
         let has_shadow: BOOL = msg_send![native_window, hasShadow];
         if has_shadow == YES {

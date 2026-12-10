@@ -3415,9 +3415,9 @@ fn begin_frame_resize(window_state: &Arc<Mutex<MacWindowState>>) {
     }
 }
 
-/// Ends the transaction `begin_frame_resize` opened, once the frame has presented in it
-/// (its parent flushes at the end of the run-loop turn), and lets GPUI's view redraw on a
-/// resize again as it did before.
+/// Ends the transaction `begin_frame_resize` opened, once the frame has presented in it,
+/// flushes it (its parent would only at the end of the run-loop turn), and lets GPUI's view
+/// redraw on a resize again as it did before.
 fn end_frame_resize(window_state: &Arc<Mutex<MacWindowState>>) {
     let mut lock = window_state.lock();
     let Some(redraw) = lock.resize_transaction.take() else {
@@ -3429,6 +3429,9 @@ fn end_frame_resize(window_state: &Arc<Mutex<MacWindowState>>) {
     drop(lock);
     unsafe {
         let _: () = msg_send![class!(CATransaction), commit];
+        // Sent at the end of the run-loop turn, the resize often missed the next refresh and
+        // showed a refresh late; flushed now, it still lands as one transaction.
+        let _: () = msg_send![class!(CATransaction), flush];
         // The window server draws a borderless window's shadow from its shape.
         let has_shadow: BOOL = msg_send![native_window, hasShadow];
         if has_shadow == YES {

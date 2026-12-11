@@ -2273,6 +2273,18 @@ impl Window {
         }
     }
 
+    /// The bytes of GPU texture this window's sprite atlas holds: its glyphs, images and SVGs.
+    pub fn sprite_atlas_bytes(&self) -> u64 {
+        self.sprite_atlas.texture_bytes()
+    }
+
+    /// Drops every sprite in this window's atlas, which otherwise only grows, and frees its
+    /// textures. The next frame repaints in full, since a reused view would name freed tiles.
+    pub fn release_sprite_atlas(&mut self) {
+        self.sprite_atlas.release();
+        self.refresh();
+    }
+
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;

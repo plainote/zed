@@ -1445,6 +1445,14 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
+    /// The bytes of texture the atlas holds. A platform that doesn't count reports 0.
+    fn texture_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Drops every tile and frees the textures. A platform that can't release does nothing.
+    fn release(&self) {}
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false

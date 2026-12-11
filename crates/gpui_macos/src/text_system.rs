@@ -4,15 +4,20 @@ use collections::{HashMap, HashSet};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
-    base::{CFRange, CFType, TCFType},
+    base::{CFRange, CFType, CFTypeRef, TCFType},
+    boolean::CFBoolean,
+    data::{CFData, CFDataRef},
+    dictionary::{CFDictionary, CFDictionaryRef},
     number::CFNumber,
-    string::CFString,
+    string::{CFString, CFStringRef},
 };
 use core_graphics::{
     base::{CGGlyph, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
     context::{CGContext, CGTextDrawingMode},
     display::CGPoint,
+    geometry::{CGRect, CGSize},
+    image::CGImage,
 };
 use core_text::{
     font::CTFont,
@@ -438,6 +443,16 @@ impl MacTextSystemState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        self.rasterize(params, glyph_bounds, true)
+    }
+
+    /// `sbix: false` draws colour glyphs through CoreText, for the test that compares the two.
+    fn rasterize(
+        &self,
+        params: &RenderGlyphParams,
+        glyph_bounds: Bounds<DevicePixels>,
+        sbix: bool,
+    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
         } else {
@@ -506,17 +521,22 @@ impl MacTextSystemState {
             } else {
                 cx.set_gray_fill_color(0.0, 1.0);
             }
-            self.fonts[params.font_id.0]
+            let font = self.fonts[params.font_id.0]
                 .native_font()
-                .clone_with_font_size(f32::from(params.font_size) as CGFloat)
-                .draw_glyphs(
-                    &[params.glyph_id.0 as CGGlyph],
+                .clone_with_font_size(f32::from(params.font_size) as CGFloat);
+            let glyph = params.glyph_id.0 as CGGlyph;
+            // Emoji have no subpixel variants, so the sbix path draws at the glyph's origin.
+            if !(params.is_emoji && sbix && draw_sbix_glyph(&font, glyph, params.scale_factor, &cx))
+            {
+                font.draw_glyphs(
+                    &[glyph],
                     &[CGPoint::new(
                         (subpixel_shift.x / params.scale_factor) as CGFloat,
                         (subpixel_shift.y / params.scale_factor) as CGFloat,
                     )],
                     cx,
                 );
+            }
 
             if params.is_emoji {
                 // Convert from RGBA with premultiplied alpha to BGRA with straight alpha.
@@ -764,10 +784,168 @@ mod lenient_font_attributes {
     }
 }
 
+/// Draws a glyph from the font's `sbix` table (Apple Color Emoji) as `CTFontDrawGlyphs` does,
+/// but decodes its PNG with ImageIO's cache off: CoreText keeps every emoji image it decodes
+/// for the life of the process, about 30 KB each, with no bound and no way to release them.
+/// Returns false, drawing nothing, when the glyph has no image; the caller then uses CoreText.
+fn draw_sbix_glyph(font: &CTFont, glyph: CGGlyph, scale_factor: f32, cx: &CGContext) -> bool {
+    let Some(table) = font.get_font_table(u32::from_be_bytes(*b"sbix")) else {
+        return false;
+    };
+    // CoreText draws the image into the glyph's bounding rect with its origin and size rounded
+    // to device pixels, from the smallest strike at least that many pixels tall.
+    let bounds = font.get_bounding_rects_for_glyphs(0 /* default orientation */, &[glyph]);
+    let scale = scale_factor as CGFloat;
+    let snap = |v: CGFloat| (v * scale).round() / scale;
+    let (width, height) = (snap(bounds.size.width), snap(bounds.size.height));
+    let Some((image, _)) = sbix_image(table.bytes(), glyph, height * scale) else {
+        return false;
+    };
+    let origin = CGPoint::new(snap(bounds.origin.x), snap(bounds.origin.y));
+    cx.draw_image(CGRect::new(&origin, &CGSize::new(width, height)), &image);
+    true
+}
+
+/// The glyph's image in the strike for `pixels`, decoded without ImageIO's cache, and whether
+/// it was mirrored (a `flip` entry names another glyph's image).
+fn sbix_image(table: &[u8], glyph: CGGlyph, pixels: CGFloat) -> Option<(CGImage, bool)> {
+    let u16_at = |at: usize| Some(u16::from_be_bytes(table.get(at..at + 2)?.try_into().ok()?));
+    let u32_at =
+        |at: usize| Some(u32::from_be_bytes(table.get(at..at + 4)?.try_into().ok()?) as usize);
+    let strikes = (0..u32_at(4)?)
+        .filter_map(|i| u32_at(8 + 4 * i))
+        .filter_map(|at| Some((u16_at(at)?, at)));
+    let (_, strike) = (strikes.clone())
+        .filter(|&(ppem, _)| CGFloat::from(ppem) >= pixels)
+        .min()
+        .or_else(|| strikes.max())?;
+    let (mut glyph, mut flip) = (usize::from(glyph), false);
+    loop {
+        let start = strike + u32_at(strike + 4 + 4 * glyph)?;
+        let end = strike + u32_at(strike + 8 + 4 * glyph)?;
+        // Each entry: an x and y origin offset, a 4-byte type, then the data.
+        let data = table.get(start + 8..end)?;
+        match table.get(start + 4..start + 8)? {
+            b"png " if flip => return Some((mirror(&decode_png(data)?)?, true)),
+            b"png " => return Some((decode_png(data)?, false)),
+            b"flip" if !flip => (glyph, flip) = (usize::from(u16_at(start + 8)?), true),
+            _ => return None,
+        }
+    }
+}
+
+/// The image mirrored left to right at its own size: CoreText mirrors a `flip` glyph's pixels
+/// before it scales them, which at a fractional size samples differently from a mirrored draw.
+fn mirror(image: &CGImage) -> Option<CGImage> {
+    let (width, height) = (image.width(), image.height());
+    let cx = CGContext::create_bitmap_context(
+        None,
+        width,
+        height,
+        8,
+        width * 4,
+        &CGColorSpace::create_device_rgb(),
+        kCGImageAlphaPremultipliedLast,
+    );
+    cx.translate(width as CGFloat, 0.);
+    cx.scale(-1., 1.);
+    let size = CGSize::new(width as CGFloat, height as CGFloat);
+    cx.draw_image(CGRect::new(&CGPoint::new(0., 0.), &size), image);
+    cx.create_image()
+}
+
+fn decode_png(bytes: &[u8]) -> Option<CGImage> {
+    use foreign_types::ForeignType as _;
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        static kCGImageSourceShouldCache: CFStringRef;
+        fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef) -> CFTypeRef;
+        fn CGImageSourceCreateImageAtIndex(
+            source: CFTypeRef,
+            index: usize,
+            options: CFDictionaryRef,
+        ) -> *mut core_graphics::sys::CGImage;
+    }
+    // A copy of the PNG (a few KB), so the image never refers to the font's table.
+    let data = CFData::from_buffer(bytes);
+    // SAFETY: both functions follow the create rule, and each result is wrapped once.
+    unsafe {
+        let options = CFDictionary::from_CFType_pairs(&[(
+            CFString::wrap_under_get_rule(kCGImageSourceShouldCache),
+            CFBoolean::false_value(),
+        )]);
+        let options = options.as_concrete_TypeRef();
+        let source = CGImageSourceCreateWithData(data.as_concrete_TypeRef(), options);
+        if source.is_null() {
+            return None;
+        }
+        let source = CFType::wrap_under_create_rule(source);
+        let image = CGImageSourceCreateImageAtIndex(source.as_CFTypeRef(), 0, options);
+        (!image.is_null()).then(|| CGImage::from_ptr(image))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::MacTextSystem;
-    use gpui::{FontRun, GlyphId, PlatformTextSystem, font, px};
+    use gpui::{FontRun, GlyphId, PlatformTextSystem, RenderGlyphParams, font, point, px};
+
+    /// The sbix path draws exactly CoreText's pixels: every 16th glyph of Apple Color Emoji
+    /// (ZWJ sequences, flags and mirrored `flip` entries included) at the panel's text sizes
+    /// (caption 12, body 14, title 15, row icons 20, the search field 22, the emoji grid 36),
+    /// at 1x and 2x. Both paths draw the same decoded image into the same rounded rect.
+    #[test]
+    fn sbix_emoji_match_coretext() {
+        let system = MacTextSystem::new();
+        // The emoji font has no "m", so GPUI reaches it only as a fallback while shaping.
+        let text_font = system.font_id(&font("Helvetica")).unwrap();
+        let runs = [FontRun {
+            len: 4,
+            font_id: text_font,
+        }];
+        let font_id = system.layout_line("😀", px(14.), &runs).runs[0].font_id;
+        let state = system.0.read();
+        assert!(state.is_emoji(font_id));
+        let native = state.fonts[font_id.0].native_font();
+        let table = native.get_font_table(u32::from_be_bytes(*b"sbix")).unwrap();
+        let (mut drawn, mut flipped) = (0, 0);
+        for glyph in (1..native.glyph_count() as u32).step_by(16) {
+            for size in [12., 14., 15., 20., 22., 36.] {
+                for scale_factor in [1., 2.] {
+                    let font = native.clone_with_font_size(size);
+                    let rect = font.get_bounding_rects_for_glyphs(0, &[glyph as u16]);
+                    let pixels = (rect.size.height * scale_factor).round();
+                    let Some((_, flip)) = super::sbix_image(table.bytes(), glyph as u16, pixels)
+                    else {
+                        continue;
+                    };
+                    let params = RenderGlyphParams {
+                        font_id,
+                        glyph_id: GlyphId(glyph),
+                        font_size: px(size as f32),
+                        subpixel_variant: point(0, 0),
+                        scale_factor: scale_factor as f32,
+                        is_emoji: true,
+                        subpixel_rendering: false,
+                        dilation: 0,
+                    };
+                    let bounds = state.raster_bounds(&params).unwrap();
+                    let ours = state.rasterize(&params, bounds, true).unwrap();
+                    let core_text = state.rasterize(&params, bounds, false).unwrap();
+                    assert!(
+                        ours == core_text,
+                        "glyph {glyph}, {size} pt x{scale_factor}"
+                    );
+                    drawn += 1;
+                    flipped += flip as usize;
+                }
+            }
+        }
+        assert!(
+            drawn > 1000 && flipped > 0,
+            "{drawn} drawn, {flipped} mirrored"
+        );
+    }
 
     #[test]
     fn test_layout_line_bom_char() {

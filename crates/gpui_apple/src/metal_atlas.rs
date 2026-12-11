@@ -90,9 +90,31 @@ impl PlatformAtlas for MetalAtlas {
             }
         }
     }
+
+    fn texture_bytes(&self) -> u64 {
+        self.0.lock().texture_bytes()
+    }
+
+    // A command buffer still in flight keeps its own reference to a texture it samples.
+    fn release(&self) {
+        let mut lock = self.0.lock();
+        lock.tiles_by_key.clear();
+        lock.monochrome_textures = AtlasTextureList::default();
+        lock.polychrome_textures = AtlasTextureList::default();
+    }
 }
 
 impl MetalAtlasState {
+    fn texture_bytes(&self) -> u64 {
+        let bytes = |list: &AtlasTextureList<MetalAtlasTexture>, depth: u64| -> u64 {
+            (list.textures.iter().flatten())
+                .map(|texture| texture.metal_texture.width() * texture.metal_texture.height())
+                .sum::<u64>()
+                * depth
+        };
+        bytes(&self.monochrome_textures, 1) + bytes(&self.polychrome_textures, 4)
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -366,6 +388,26 @@ mod tests {
         atlas.remove(&big_key_a);
         let tile_b = insert_tile(&atlas, &big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn test_release_frees_every_texture() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let big = Size {
+            width: DevicePixels(700),
+            height: DevicePixels(700),
+        };
+        for id in 0..3 {
+            insert_tile(&atlas, &make_image_key(id, 0), big);
+        }
+        assert_eq!(atlas.texture_bytes(), 3 * 1024 * 1024 * 4);
+        atlas.release();
+        assert_eq!(atlas.texture_bytes(), 0);
+        let tile = insert_tile(&atlas, &make_image_key(0, 0), big);
+        assert_eq!(tile.texture_id.index, 0);
+        assert_eq!(atlas.texture_bytes(), 1024 * 1024 * 4);
     }
 
     #[test]

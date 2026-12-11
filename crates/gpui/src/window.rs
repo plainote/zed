@@ -2273,6 +2273,15 @@ impl Window {
         }
     }
 
+    /// Frees this window's sprite atlas, which otherwise only grows, if its textures hold more
+    /// than `bytes`; glyphs, images and SVGs share them, so all go. The next frame repaints in
+    /// full, since a reused view would name freed tiles, so call it for a window off screen,
+    /// outside a draw: during one it frees nothing. True if it freed the textures.
+    pub fn release_sprite_atlas_above(&mut self, bytes: u64) -> bool {
+        let released = self.invalidator.not_drawing() && self.sprite_atlas.release_above(bytes);
+        released.then(|| self.refresh()).is_some()
+    }
+
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;

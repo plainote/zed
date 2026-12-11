@@ -90,6 +90,22 @@ impl PlatformAtlas for MetalAtlas {
             }
         }
     }
+
+    // A command buffer still in flight keeps its own reference to a texture it samples.
+    fn release_above(&self, bytes: u64) -> bool {
+        let mut lock = self.0.lock();
+        let lists = [&lock.monochrome_textures, &lock.polychrome_textures];
+        let textures = lists.iter().flat_map(|list| &list.textures).flatten();
+        let size = |t: &MetalAtlasTexture| t.bytes_per_pixel() as u64 * t.metal_texture.width();
+        let held: u64 = textures.map(|t| size(t) * t.metal_texture.height()).sum();
+        if held <= bytes {
+            return false;
+        }
+        lock.tiles_by_key.clear();
+        lock.monochrome_textures = AtlasTextureList::default();
+        lock.polychrome_textures = AtlasTextureList::default();
+        true
+    }
 }
 
 impl MetalAtlasState {
@@ -366,6 +382,21 @@ mod tests {
         atlas.remove(&big_key_a);
         let tile_b = insert_tile(&atlas, &big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn test_release_frees_every_texture() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let big = gpui::size(DevicePixels(700), DevicePixels(700));
+        for id in 0..2 {
+            insert_tile(&atlas, &make_image_key(id, 0), big);
+        }
+        // Two 1024-pixel textures of four bytes a pixel.
+        assert!(!atlas.release_above(8 << 20));
+        assert!(atlas.release_above((8 << 20) - 1));
+        assert!(!atlas.release_above(0), "nothing left");
     }
 
     #[test]
